@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # React + TypeScript + Vite
 
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
@@ -73,3 +74,7 @@ export default defineConfig([
 ])
 
 ```
+=======
+# seat-shuffle
+学校や食事会向けに使えるWeb席替えアプリ。教室の陣形作成やテーブル別の席番号割り振り、名簿の表入力・自動保存に対応しています。
+>>>>>>> 22ad1cb5c22dc98330ee890f78e796e070952cd6
