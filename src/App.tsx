@@ -12,6 +12,7 @@ type ScreenStep =
 type SchoolMode = "random" | "manual";
 type OverflowMode = "last-table" | "distribute-evenly";
 type FrontAnchor = "top-blackboard" | "bottom-teacher-desk";
+type SeatDisplayMode = "current" | "name-kana" | "kanji-only";
 
 interface TableAssignment {
   tableNumber: number;
@@ -39,6 +40,11 @@ interface EditingTarget {
   col: number;
 }
 
+interface SchoolOptions {
+  avoidSameNeighbors: boolean;
+  frontTwoRowStudentIds: string[];
+}
+
 interface PersistedAppState {
   tableCount: number;
   capacities: number[];
@@ -48,9 +54,13 @@ interface PersistedAppState {
   schoolMode: SchoolMode;
   frontAnchor: FrontAnchor;
   seatGrid: SeatCell[][];
+  currentSeatGrid: SeatCell[][];
+  previousSeatGrid: SeatCell[][] | null;
+  seatDisplayMode: SeatDisplayMode;
+  schoolOptions: SchoolOptions;
 }
 
-const STORAGE_KEY = "seat_shuffle_maker_state_v1";
+const STORAGE_KEY = "seat_shuffle_maker_state_v2";
 
 const TABLE_ACCENTS = [
   { bg: "#eef2ff", border: "#6366f1", badgeBg: "#4338ca", text: "#1e1b4b" },
@@ -122,7 +132,7 @@ function parseDinnerNames(raw: string): string[] {
 
 function createInitialGrid(rows: number, cols: number): SeatCell[][] {
   return Array.from({ length: rows }, (_, r) =>
-    Array.from({ length: cols }, (_, c) => ({
+    Array.from({ length: cols }, (_, c): SeatCell => ({
       id: `r${r}-c${c}-${Math.random().toString(36).slice(2, 7)}`,
       row: r,
       col: c,
@@ -130,6 +140,100 @@ function createInitialGrid(rows: number, cols: number): SeatCell[][] {
       student: null,
     }))
   );
+}
+
+function cloneSeatGrid(grid: SeatCell[][]): SeatCell[][] {
+  return grid.map((row) =>
+    row.map((cell): SeatCell => ({
+      ...cell,
+      student: cell.student ? { ...cell.student } : null,
+    }))
+  );
+}
+
+function syncGridDimensions(
+  source: SeatCell[][],
+  targetRows: number,
+  targetCols: number
+): SeatCell[][] {
+  return Array.from({ length: targetRows }, (_, r) =>
+    Array.from({ length: targetCols }, (_, c): SeatCell => {
+      const existing = source[r]?.[c];
+      if (existing) {
+        return {
+          ...existing,
+          row: r,
+          col: c,
+          student: existing.student ? { ...existing.student } : null,
+        };
+      }
+      return {
+        id: `r${r}-c${c}-${Math.random().toString(36).slice(2, 7)}`,
+        row: r,
+        col: c,
+        enabled: true,
+        student: null,
+      };
+    })
+  );
+}
+
+function getStudentKey(st: StudentEntry | null): string | null {
+  if (!st) return null;
+  if (st.id) return st.id;
+  return `${st.number}__${st.name}__${st.furigana}`;
+}
+
+function getNeighborPairs(grid: SeatCell[][] | null): Set<string> {
+  const pairs = new Set<string>();
+  if (!grid || grid.length === 0) return pairs;
+  const rows = grid.length;
+  const cols = grid[0].length;
+  const dirs = [
+    [-1, -1],
+    [-1, 0],
+    [-1, 1],
+    [0, -1],
+    [0, 1],
+    [1, -1],
+    [1, 0],
+    [1, 1],
+  ];
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const a = getStudentKey(grid[r]?.[c]?.student ?? null);
+      if (!a) continue;
+      for (const [dr, dc] of dirs) {
+        const nr = r + dr;
+        const nc = c + dc;
+        if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue;
+        const b = getStudentKey(grid[nr]?.[nc]?.student ?? null);
+        if (!b || a === b) continue;
+        pairs.add(a < b ? `${a}::${b}` : `${b}::${a}`);
+      }
+    }
+  }
+  return pairs;
+}
+
+function countNeighborConflicts(
+  candidateGrid: SeatCell[][],
+  forbiddenPairs: Set<string>
+): number {
+  if (forbiddenPairs.size === 0) return 0;
+  const currentPairs = getNeighborPairs(candidateGrid);
+  let conflicts = 0;
+  currentPairs.forEach((pair) => {
+    if (forbiddenPairs.has(pair)) conflicts += 1;
+  });
+  return conflicts;
+}
+
+function formatKanjiFullNameOnly(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/[（(][^）)]*[）)]/g, "").trim();
 }
 
 function loadSavedState(): Partial<PersistedAppState> {
@@ -184,6 +288,10 @@ function downloadCsvFile(filename: string, rows: string[][]): void {
   URL.revokeObjectURL(url);
 }
 
+function isValidTableCount(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && value <= 20;
+}
+
 export default function App() {
   const saved = useMemo(() => loadSavedState(), []);
 
@@ -191,9 +299,8 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string>("");
   const [saveNotice, setSaveNotice] = useState<string>("");
 
-  // --- 食事会モード用 ---
-  const [tableCount, setTableCount] = useState<number>(
-    typeof saved.tableCount === "number" ? saved.tableCount : 3
+  const [tableCountInput, setTableCountInput] = useState<string>(
+    typeof saved.tableCount === "number" ? String(saved.tableCount) : "3"
   );
   const [capacities, setCapacities] = useState<number[]>(
     Array.isArray(saved.capacities) && saved.capacities.length > 0
@@ -213,7 +320,6 @@ export default function App() {
   const [dinnerTables, setDinnerTables] = useState<TableAssignment[]>([]);
   const [dinnerOverflowCount, setDinnerOverflowCount] = useState<number>(0);
 
-  // --- 学校モード用（表形式名簿） ---
   const [rosterRows, setRosterRows] = useState<StudentEntry[]>(
     Array.isArray(saved.rosterRows) && saved.rosterRows.length > 0
       ? saved.rosterRows
@@ -232,6 +338,31 @@ export default function App() {
       ? saved.seatGrid
       : createInitialGrid(6, 6)
   );
+  const [currentSeatGrid, setCurrentSeatGrid] = useState<SeatCell[][]>(
+    Array.isArray(saved.currentSeatGrid) && saved.currentSeatGrid.length > 0
+      ? saved.currentSeatGrid
+      : createInitialGrid(6, 6)
+  );
+  const [previousSeatGrid, setPreviousSeatGrid] = useState<SeatCell[][] | null>(
+    Array.isArray(saved.previousSeatGrid) ? saved.previousSeatGrid : null
+  );
+  const [seatDisplayMode, setSeatDisplayMode] = useState<SeatDisplayMode>(
+    saved.seatDisplayMode === "name-kana" || saved.seatDisplayMode === "kanji-only"
+      ? saved.seatDisplayMode
+      : "current"
+  );
+  const [isOptionsOpen, setIsOptionsOpen] = useState<boolean>(false);
+  const [schoolOptions, setSchoolOptions] = useState<SchoolOptions>({
+    avoidSameNeighbors:
+      typeof saved.schoolOptions?.avoidSameNeighbors === "boolean"
+        ? saved.schoolOptions.avoidSameNeighbors
+        : true,
+    frontTwoRowStudentIds: Array.isArray(
+      saved.schoolOptions?.frontTwoRowStudentIds
+    )
+      ? saved.schoolOptions.frontTwoRowStudentIds
+      : [],
+  });
   const [assignedResultGrid, setAssignedResultGrid] = useState<SeatCell[][]>([]);
   const [editingTarget, setEditingTarget] = useState<EditingTarget | null>(null);
   const [swapSource, setSwapSource] = useState<EditingTarget | null>(null);
@@ -239,56 +370,11 @@ export default function App() {
   const [manualQuery, setManualQuery] = useState<string>("");
   const [manualFeedback, setManualFeedback] = useState<string>("");
 
-  // ブラウザ（localStorage）への自動保存
-  useEffect(() => {
-    try {
-      const payload: PersistedAppState = {
-        tableCount,
-        capacities,
-        overflowMode,
-        rawDinnerNames,
-        rosterRows,
-        schoolMode,
-        frontAnchor,
-        seatGrid,
-      };
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-    } catch {
-      // ストレージ容量超過やプライベートブラウズ制限時は無視
-    }
-  }, [
-    tableCount,
-    capacities,
-    overflowMode,
-    rawDinnerNames,
-    rosterRows,
-    schoolMode,
-    frontAnchor,
-    seatGrid,
-  ]);
-
-  const handleResetSavedData = () => {
-    try {
-      window.localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      // 無視
-    }
-    setTableCount(3);
-    setCapacities([4, 4, 4]);
-    setOverflowMode("last-table");
-    setRawDinnerNames(DEFAULT_DINNER_NAMES);
-    setRosterRows(INITIAL_ROSTER_ROWS);
-    setSchoolMode("random");
-    setFrontAnchor("top-blackboard");
-    setSeatGrid(createInitialGrid(6, 6));
-    setAssignedResultGrid([]);
-    setEditingTarget(null);
-    setSwapSource(null);
-    setIsSwapMode(false);
-    setManualFeedback("");
-    setErrorMessage("");
-    setSaveNotice("保存データを初期状態に戻しました。");
-  };
+  const parsedTableCount = Number(tableCountInput);
+  const canEditPerTableCapacity =
+    tableCountInput.trim() !== "" &&
+    !Number.isNaN(parsedTableCount) &&
+    isValidTableCount(parsedTableCount);
 
   const dinnerTotalCapacity = capacities.reduce((sum, cap) => sum + cap, 0);
   const parsedDinnerNames = parseDinnerNames(rawDinnerNames);
@@ -318,13 +404,23 @@ export default function App() {
   }, [manualQuery, activeStudents]);
 
   const seatMinWidthPx = useMemo(() => {
-    let maxScore = 5;
+    let maxScore = 4;
 
     const checkEntry = (st: StudentEntry | null | undefined) => {
       if (!st) return;
-      const nameScore = getDisplayLength(st.name);
-      const kanaScore = getDisplayLength(st.furigana) * 0.7;
-      const numScore = getDisplayLength(st.number) * 0.75;
+      const textToMeasure =
+        seatDisplayMode === "kanji-only"
+          ? formatKanjiFullNameOnly(st.name)
+          : st.name;
+      const nameScore = getDisplayLength(textToMeasure);
+      const kanaScore =
+        seatDisplayMode === "kanji-only"
+          ? 0
+          : getDisplayLength(st.furigana) * 0.65;
+      const numScore =
+        seatDisplayMode === "kanji-only"
+          ? 0
+          : getDisplayLength(st.number) * 0.65;
       maxScore = Math.max(maxScore, nameScore, kanaScore, numScore);
     };
 
@@ -333,11 +429,12 @@ export default function App() {
       row.forEach((cell) => checkEntry(cell.student))
     );
 
-    const computed = Math.round(72 + maxScore * 17);
-    return Math.max(135, Math.min(340, computed));
-  }, [activeStudents, assignedResultGrid]);
+    const computed = Math.round(52 + maxScore * 13.5);
+    return Math.max(108, Math.min(260, computed));
+  }, [activeStudents, assignedResultGrid, seatDisplayMode]);
 
   const seatMinHeightPx = useMemo(() => {
+    if (seatDisplayMode === "kanji-only") return 46;
     const longestNameLen = Math.max(
       0,
       ...activeStudents.map((s) => s.name.length),
@@ -345,8 +442,8 @@ export default function App() {
         r.map((c) => c.student?.name.length ?? 0)
       )
     );
-    return longestNameLen >= 10 ? 78 : 66;
-  }, [activeStudents, assignedResultGrid]);
+    return longestNameLen >= 10 ? 58 : 50;
+  }, [activeStudents, assignedResultGrid, seatDisplayMode]);
 
   const enabledSeatCount = useMemo(() => {
     return seatGrid.reduce(
@@ -369,7 +466,79 @@ export default function App() {
       : indexed;
   }, [assignedResultGrid, frontAnchor]);
 
-  // --- 名簿テーブル操作＆1列/複数列ペースト ---
+  const syncedCurrentGridForStart = useMemo(
+    () => syncGridDimensions(currentSeatGrid, rowCount, colCount),
+    [currentSeatGrid, rowCount, colCount]
+  );
+
+  useEffect(() => {
+    try {
+      const numericToPersist = canEditPerTableCapacity ? parsedTableCount : 3;
+      const payload: PersistedAppState = {
+        tableCount: numericToPersist,
+        capacities,
+        overflowMode,
+        rawDinnerNames,
+        rosterRows,
+        schoolMode,
+        frontAnchor,
+        seatGrid,
+        currentSeatGrid,
+        previousSeatGrid,
+        seatDisplayMode,
+        schoolOptions,
+      };
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // 無視
+    }
+  }, [
+    canEditPerTableCapacity,
+    parsedTableCount,
+    capacities,
+    overflowMode,
+    rawDinnerNames,
+    rosterRows,
+    schoolMode,
+    frontAnchor,
+    seatGrid,
+    currentSeatGrid,
+    previousSeatGrid,
+    seatDisplayMode,
+    schoolOptions,
+  ]);
+
+  const handleResetSavedData = () => {
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // 無視
+    }
+    setTableCountInput("3");
+    setCapacities([4, 4, 4]);
+    setOverflowMode("last-table");
+    setRawDinnerNames(DEFAULT_DINNER_NAMES);
+    setRosterRows(INITIAL_ROSTER_ROWS);
+    setSchoolMode("random");
+    setFrontAnchor("top-blackboard");
+    setSeatGrid(createInitialGrid(6, 6));
+    setCurrentSeatGrid(createInitialGrid(6, 6));
+    setPreviousSeatGrid(null);
+    setSeatDisplayMode("current");
+    setIsOptionsOpen(false);
+    setSchoolOptions({
+      avoidSameNeighbors: true,
+      frontTwoRowStudentIds: [],
+    });
+    setAssignedResultGrid([]);
+    setEditingTarget(null);
+    setSwapSource(null);
+    setIsSwapMode(false);
+    setManualFeedback("");
+    setErrorMessage("");
+    setSaveNotice("保存データを初期状態に戻しました。");
+  };
+
   const handleRosterFieldChange = (
     rowIndex: number,
     field: "number" | "name" | "furigana",
@@ -420,9 +589,7 @@ export default function App() {
 
     const hasAnyTab = lines.some((line) => line.includes("\t"));
     const parsedMatrix = lines.map((line) =>
-      hasAnyTab
-        ? line.split("\t").map((c) => c.trim())
-        : [line.trim()]
+      hasAnyTab ? line.split("\t").map((c) => c.trim()) : [line.trim()]
     );
 
     const isMultiRowOrMultiCol =
@@ -445,7 +612,6 @@ export default function App() {
         const currentRow = next[targetRowIdx];
 
         if (cols.length === 1) {
-          // 1列ずつコピーした縦リストを、選択中の列にそのまま流し込む
           const val = cols[0] ?? "";
           if (startColIdx === 0) currentRow.number = val;
           else if (startColIdx === 1) currentRow.name = val;
@@ -472,21 +638,80 @@ export default function App() {
     window.print();
   };
 
-  // --- 食事会ハンドラ ---
-  const handleTableCountChange = (nextCount: number) => {
-    const clamped = Math.max(
-      1,
-      Math.min(20, Number.isNaN(nextCount) ? 1 : nextCount)
-    );
-    setTableCount(clamped);
-    setCapacities((prev) => {
-      if (prev.length === clamped) return prev;
-      if (prev.length > clamped) return prev.slice(0, clamped);
-      return [...prev, ...Array(clamped - prev.length).fill(4)];
+  const handleCurrentSeatAssign = (
+    rIdx: number,
+    cIdx: number,
+    studentId: string
+  ) => {
+    const chosen =
+      studentId === ""
+        ? null
+        : activeStudents.find((s) => s.id === studentId) ?? null;
+
+    setCurrentSeatGrid((prev) => {
+      const synced = syncGridDimensions(prev, rowCount, colCount);
+      return synced.map((row, r) =>
+        row.map((cell, c): SeatCell => {
+          if (chosen && cell.student?.id === chosen.id) {
+            return { ...cell, student: null };
+          }
+          if (r === rIdx && c === cIdx) {
+            return { ...cell, student: chosen ? { ...chosen } : null };
+          }
+          return cell;
+        })
+      );
     });
   };
 
+  const handleRegisterCurrentSeatMap = () => {
+    const syncedCurrent = syncGridDimensions(currentSeatGrid, rowCount, colCount);
+    const hasAnyAssigned = syncedCurrent.some((row) =>
+      row.some((cell) => cell.student !== null)
+    );
+    const sourceToSave = hasAnyAssigned ? syncedCurrent : assignedResultGrid;
+    const hasSourceData = sourceToSave.some((row) =>
+      row.some((cell) => cell.student !== null)
+    );
+
+    if (!hasSourceData) {
+      setErrorMessage(
+        "現在の座席表に生徒が1人以上配置されている状態で登録してください。"
+      );
+      return;
+    }
+
+    const cloned = cloneSeatGrid(sourceToSave);
+    setPreviousSeatGrid(cloned);
+    setCurrentSeatGrid(cloned);
+    setSeatGrid((prev) =>
+      prev.map((row, r) =>
+        row.map((cell, c): SeatCell => {
+          const curCell = cloned[r]?.[c];
+          return curCell ? { ...cell, enabled: curCell.enabled } : cell;
+        })
+      )
+    );
+    setErrorMessage("");
+    setSaveNotice(
+      "現在の座席表を登録しました。次回の席替えで「前回と同じ隣を避ける」基準として使われます。"
+    );
+  };
+
+  const handleTableCountInputChange = (rawValue: string) => {
+    setTableCountInput(rawValue);
+    const num = Number(rawValue);
+    if (rawValue.trim() !== "" && !Number.isNaN(num) && isValidTableCount(num)) {
+      setCapacities((prev) => {
+        if (prev.length === num) return prev;
+        if (prev.length > num) return prev.slice(0, num);
+        return [...prev, ...Array(num - prev.length).fill(4)];
+      });
+    }
+  };
+
   const handleCapacityChange = (index: number, value: number) => {
+    if (!canEditPerTableCapacity) return;
     const safeCap = Math.max(1, Math.min(30, Number.isNaN(value) ? 1 : value));
     setCapacities((prev) =>
       prev.map((cap, idx) => (idx === index ? safeCap : cap))
@@ -628,7 +853,6 @@ export default function App() {
     link.click();
   };
 
-  // --- 学校陣形ハンドラ ---
   const handleAddColumn = () => {
     setSeatGrid((prev) =>
       prev.map((row, rIdx) => {
@@ -643,7 +867,7 @@ export default function App() {
         };
         const nextRow = [...row];
         nextRow.splice(insertIndex, 0, newCell);
-        return nextRow.map((cell, cIdx) => ({ ...cell, col: cIdx }));
+        return nextRow.map((cell, cIdx): SeatCell => ({ ...cell, col: cIdx }));
       })
     );
   };
@@ -655,7 +879,7 @@ export default function App() {
       const removeIndex = Math.floor((currentCols - 1) / 2);
       return prev.map((row) => {
         const nextRow = row.filter((_, cIdx) => cIdx !== removeIndex);
-        return nextRow.map((cell, cIdx) => ({ ...cell, col: cIdx }));
+        return nextRow.map((cell, cIdx): SeatCell => ({ ...cell, col: cIdx }));
       });
     });
   };
@@ -664,7 +888,7 @@ export default function App() {
     setSeatGrid((prev) => {
       const cols = prev[0]?.length ?? 6;
       const nextRowIndex = prev.length;
-      const newRow: SeatCell[] = Array.from({ length: cols }, (_, cIdx) => ({
+      const newRow: SeatCell[] = Array.from({ length: cols }, (_, cIdx): SeatCell => ({
         id: `r${nextRowIndex}-c${cIdx}-${Math.random().toString(36).slice(2, 7)}`,
         row: nextRowIndex,
         col: cIdx,
@@ -687,7 +911,7 @@ export default function App() {
       prev.map((row, rIdx) =>
         rIdx !== rowIndex
           ? row
-          : row.map((cell, cIdx) =>
+          : row.map((cell, cIdx): SeatCell =>
             cIdx !== colIndex
               ? cell
               : { ...cell, enabled: !cell.enabled, student: null }
@@ -696,36 +920,176 @@ export default function App() {
     );
   };
 
+  const toggleFrontTwoRowStudent = (studentId: string) => {
+    setSchoolOptions((prev) => {
+      const exists = prev.frontTwoRowStudentIds.includes(studentId);
+      return {
+        ...prev,
+        frontTwoRowStudentIds: exists
+          ? prev.frontTwoRowStudentIds.filter((id) => id !== studentId)
+          : [...prev.frontTwoRowStudentIds, studentId],
+      };
+    });
+  };
+
+  const savePreviousSnapshot = (gridToSave: SeatCell[][]) => {
+    const hasAssigned = gridToSave.some((row) =>
+      row.some((cell) => cell.student !== null)
+    );
+    if (hasAssigned) {
+      setPreviousSeatGrid(cloneSeatGrid(gridToSave));
+      setCurrentSeatGrid(cloneSeatGrid(gridToSave));
+    }
+  };
+
   const runRandomSchoolShuffle = () => {
     if (activeStudents.length !== enabledSeatCount) {
       return;
     }
-    const shuffledStudents = shuffleArray(activeStudents);
-    let idx = 0;
 
-    const nextResultGrid: SeatCell[][] = seatGrid.map((row) =>
-      row.map((cell) => {
-        if (!cell.enabled) {
-          return { ...cell, student: null };
-        }
-        const assignedStudent = shuffledStudents[idx] ?? null;
-        idx += 1;
-        return { ...cell, student: assignedStudent };
-      })
+    const existingHasSeats = assignedResultGrid.some((row) =>
+      row.some((cell) => cell.student !== null)
     );
+    const effectivePrevious = existingHasSeats
+      ? assignedResultGrid
+      : previousSeatGrid;
+    if (existingHasSeats) {
+      savePreviousSnapshot(assignedResultGrid);
+    }
+
+    const validFrontSet = new Set(schoolOptions.frontTwoRowStudentIds);
+    const frontStudents = activeStudents.filter((s) => validFrontSet.has(s.id));
+    const otherStudents = activeStudents.filter((s) => !validFrontSet.has(s.id));
+
+    const frontCoords: { r: number; c: number }[] = [];
+    const otherCoords: { r: number; c: number }[] = [];
+
+    seatGrid.forEach((row, r) => {
+      row.forEach((cell, c) => {
+        if (!cell.enabled) return;
+        if (r < 2) frontCoords.push({ r, c });
+        else otherCoords.push({ r, c });
+      });
+    });
+
+    const forbiddenPairs = schoolOptions.avoidSameNeighbors
+      ? getNeighborPairs(effectivePrevious)
+      : new Set<string>();
+
+    const attempts = schoolOptions.avoidSameNeighbors ? 150 : 10;
+    let bestGrid: SeatCell[][] | null = null;
+    let bestConflicts = Number.POSITIVE_INFINITY;
+    let bestFrontPlaced = -1;
+
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const shuffledFrontStudents = shuffleArray(frontStudents);
+      const shuffledOtherStudents = shuffleArray(otherStudents);
+      const shuffledFrontCoords = shuffleArray(frontCoords);
+      const shuffledOtherCoords = shuffleArray(otherCoords);
+
+      const candidate: SeatCell[][] = Array.from({ length: rowCount }, (_, r) =>
+        Array.from({ length: colCount }, (_, c): SeatCell => ({
+          id: `r${r}-c${c}-${Math.random().toString(36).slice(2, 7)}`,
+          row: r,
+          col: c,
+          enabled: seatGrid[r]?.[c]?.enabled ?? true,
+          student: null,
+        }))
+      );
+
+      let placedFront = 0;
+      const overflowFront: StudentEntry[] = [];
+
+      shuffledFrontStudents.forEach((st, idx) => {
+        if (idx < shuffledFrontCoords.length) {
+          const coord = shuffledFrontCoords[idx];
+          const targetCell = candidate[coord.r]?.[coord.c];
+          if (targetCell) {
+            targetCell.student = { ...st };
+            placedFront += 1;
+          }
+        } else {
+          overflowFront.push(st);
+        }
+      });
+
+      const remainingCoords: { r: number; c: number }[] = [
+        ...shuffledFrontCoords.slice(placedFront),
+        ...shuffledOtherCoords,
+      ];
+      const remainingStudents = shuffleArray([
+        ...overflowFront,
+        ...shuffledOtherStudents,
+      ]);
+
+      remainingStudents.forEach((st, idx) => {
+        const coord = remainingCoords[idx];
+        if (coord) {
+          const targetCell = candidate[coord.r]?.[coord.c];
+          if (targetCell) {
+            targetCell.student = { ...st };
+          }
+        }
+      });
+
+      const conflicts = countNeighborConflicts(candidate, forbiddenPairs);
+      if (
+        conflicts < bestConflicts ||
+        (conflicts === bestConflicts && placedFront > bestFrontPlaced)
+      ) {
+        bestGrid = candidate;
+        bestConflicts = conflicts;
+        bestFrontPlaced = placedFront;
+      }
+
+      if (
+        conflicts === 0 &&
+        placedFront === Math.min(frontStudents.length, frontCoords.length)
+      ) {
+        break;
+      }
+    }
 
     setEditingTarget(null);
     setSwapSource(null);
     setIsSwapMode(false);
     setManualQuery("");
-    setManualFeedback("");
-    setAssignedResultGrid(nextResultGrid);
+
+    const infoParts: string[] = [];
+    if (schoolOptions.avoidSameNeighbors) {
+      infoParts.push(
+        bestConflicts === 0
+          ? "前回と同じ隣なし"
+          : `前回と同じ隣 ${bestConflicts}組`
+      );
+    }
+    if (frontStudents.length > 0) {
+      infoParts.push(
+        `前方2行配置 ${Math.max(0, bestFrontPlaced)}/${frontStudents.length}人`
+      );
+    }
+    setManualFeedback(
+      infoParts.length > 0
+        ? `ランダム配置を完了しました（${infoParts.join(" / ")}）。`
+        : "ランダム配置を完了しました。"
+    );
+
+    if (bestGrid) {
+      setAssignedResultGrid(bestGrid);
+    }
     setStep("school-result");
   };
 
   const openManualBlankGrid = () => {
+    const existingHasSeats = assignedResultGrid.some((row) =>
+      row.some((cell) => cell.student !== null)
+    );
+    if (existingHasSeats) {
+      savePreviousSnapshot(assignedResultGrid);
+    }
+
     const blankResultGrid: SeatCell[][] = seatGrid.map((row) =>
-      row.map((cell) => ({
+      row.map((cell): SeatCell => ({
         ...cell,
         student: null,
       }))
@@ -793,11 +1157,13 @@ export default function App() {
       const cellB = prev[second.row]?.[second.col];
       if (!cellA?.enabled || !cellB?.enabled) return prev;
 
+      savePreviousSnapshot(prev);
+
       const studentA = cellA.student;
       const studentB = cellB.student;
 
       return prev.map((row, rIdx) =>
-        row.map((cell, cIdx) => {
+        row.map((cell, cIdx): SeatCell => {
           if (rIdx === first.row && cIdx === first.col) {
             return { ...cell, student: studentB };
           }
@@ -809,7 +1175,7 @@ export default function App() {
       );
     });
     setManualFeedback(
-      `${first.row + 1}行${first.col + 1}列と ${second.row + 1}行${second.col + 1}列の席を入れ替えました。`
+      `${first.row + 1}行${first.col + 1}列と ${second.row + 1}行${second.col + 1}列の席を入れ替え、前回配置を自動保存しました。`
     );
   };
 
@@ -861,15 +1227,16 @@ export default function App() {
     const targetCell = assignedResultGrid[rIdx]?.[cIdx];
     if (!targetCell || !targetCell.enabled) return;
 
-    setAssignedResultGrid((prev) =>
-      prev.map((row, rowIndex) =>
+    setAssignedResultGrid((prev) => {
+      savePreviousSnapshot(prev);
+      return prev.map((row, rowIndex) =>
         rowIndex !== rIdx
           ? row
-          : row.map((cell, colIndex) =>
+          : row.map((cell, colIndex): SeatCell =>
             colIndex !== cIdx ? cell : { ...cell, student: null }
           )
-      )
-    );
+      );
+    });
     setSwapSource(null);
     setIsSwapMode(false);
     setEditingTarget({ row: rIdx, col: cIdx });
@@ -883,9 +1250,10 @@ export default function App() {
     if (!editingTarget) return;
     const { row: targetRow, col: targetCol } = editingTarget;
 
-    setAssignedResultGrid((prev) =>
-      prev.map((row, rIdx) =>
-        row.map((cell, cIdx) => {
+    setAssignedResultGrid((prev) => {
+      savePreviousSnapshot(prev);
+      return prev.map((row, rIdx) =>
+        row.map((cell, cIdx): SeatCell => {
           if (!cell.enabled) return cell;
 
           const isSameStudent =
@@ -902,13 +1270,13 @@ export default function App() {
           }
           return cell;
         })
-      )
-    );
+      );
+    });
 
     setEditingTarget(null);
     setManualQuery("");
     setManualFeedback(
-      `${targetRow + 1}行・${targetCol + 1}列に「${matched.name}」さんを配置しました。`
+      `${targetRow + 1}行・${targetCol + 1}列に「${matched.name}」さんを配置し、前回配置を自動保存しました。`
     );
   };
 
@@ -924,10 +1292,15 @@ export default function App() {
 
   const handleExportSchoolCsv = () => {
     const rows: string[][] = [
-      ["表示行", "列", "状態", "出席番号", "名前", "ふりがな"],
+      ["表示行", "列", "状態", "出席番号", "表示名", "ふりがな"],
     ];
     displayResultRows.forEach(({ row }, visualRowIdx) => {
       row.forEach((cell, colIdx) => {
+        const displayName =
+          cell.student && seatDisplayMode === "kanji-only"
+            ? formatKanjiFullNameOnly(cell.student.name)
+            : cell.student?.name ?? "";
+
         if (!cell.enabled) {
           rows.push([
             String(visualRowIdx + 1),
@@ -942,9 +1315,9 @@ export default function App() {
             String(visualRowIdx + 1),
             String(colIdx + 1),
             "配置済み",
-            cell.student.number,
-            cell.student.name,
-            cell.student.furigana,
+            seatDisplayMode === "kanji-only" ? "" : cell.student.number,
+            displayName,
+            seatDisplayMode === "kanji-only" ? "" : cell.student.furigana,
           ]);
         } else {
           rows.push([
@@ -965,15 +1338,15 @@ export default function App() {
     if (displayResultRows.length === 0) return;
     const cols = resultColCount;
     const rowsCount = displayResultRows.length;
-    const cellW = Math.max(150, seatMinWidthPx);
-    const cellH = Math.max(66, seatMinHeightPx);
-    const gap = 12;
-    const pad = 28;
-    const boardH = 44;
+    const cellW = Math.max(116, seatMinWidthPx);
+    const cellH = Math.max(46, seatMinHeightPx);
+    const gap = 8;
+    const pad = 24;
+    const boardH = 40;
 
     const canvas = document.createElement("canvas");
     canvas.width = pad * 2 + cols * cellW + (cols - 1) * gap;
-    canvas.height = pad * 2 + boardH + 22 + rowsCount * cellH + (rowsCount - 1) * gap;
+    canvas.height = pad * 2 + boardH + 16 + rowsCount * cellH + (rowsCount - 1) * gap;
 
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
@@ -988,19 +1361,19 @@ export default function App() {
         ? pad
         : canvas.height - pad - boardH;
     const gridStartY =
-      frontAnchor === "top-blackboard" ? pad + boardH + 22 : pad;
+      frontAnchor === "top-blackboard" ? pad + boardH + 16 : pad;
 
     ctx.fillStyle = "#14532d";
     ctx.strokeStyle = "#92400e";
-    ctx.lineWidth = 4;
-    drawRoundedRect(ctx, pad, boardY, canvas.width - pad * 2, boardH, 10);
+    ctx.lineWidth = 3;
+    drawRoundedRect(ctx, pad, boardY, canvas.width - pad * 2, boardH, 8);
     ctx.fill();
     ctx.stroke();
 
     ctx.fillStyle = "#f8fafc";
-    ctx.font = 'bold 18px "Hiragino Sans", "Meiryo", sans-serif';
+    ctx.font = 'bold 16px "Hiragino Sans", "Meiryo", sans-serif';
     ctx.textAlign = "center";
-    ctx.fillText(anchorLabel, canvas.width / 2, boardY + 28);
+    ctx.fillText(anchorLabel, canvas.width / 2, boardY + 25);
     ctx.textAlign = "left";
 
     displayResultRows.forEach(({ row }, rIdx) => {
@@ -1012,27 +1385,39 @@ export default function App() {
 
         ctx.fillStyle = st ? "#ffffff" : "#f1f5f9";
         ctx.strokeStyle = st ? "#6366f1" : "#94a3b8";
-        ctx.lineWidth = 2;
-        drawRoundedRect(ctx, x, y, cellW, cellH, 10);
+        ctx.lineWidth = 1.5;
+        drawRoundedRect(ctx, x, y, cellW, cellH, 8);
         ctx.fill();
         ctx.stroke();
 
         if (st) {
-          ctx.fillStyle = "#eef2ff";
-          drawRoundedRect(ctx, x + 10, y + 14, 34, 24, 6);
-          ctx.fill();
+          if (seatDisplayMode === "kanji-only") {
+            ctx.fillStyle = "#0f172a";
+            ctx.font = 'bold 14px "Hiragino Sans", "Meiryo", sans-serif';
+            ctx.textAlign = "center";
+            ctx.fillText(
+              formatKanjiFullNameOnly(st.name),
+              x + cellW / 2,
+              y + cellH / 2 + 5
+            );
+            ctx.textAlign = "left";
+          } else {
+            ctx.fillStyle = "#eef2ff";
+            drawRoundedRect(ctx, x + 6, y + 10, 26, 20, 5);
+            ctx.fill();
 
-          ctx.fillStyle = "#4338ca";
-          ctx.font = 'bold 12px "Hiragino Sans", "Meiryo", sans-serif';
-          ctx.fillText(st.number, x + 16, y + 30);
+            ctx.fillStyle = "#4338ca";
+            ctx.font = 'bold 11px "Hiragino Sans", "Meiryo", sans-serif';
+            ctx.fillText(st.number, x + 10, y + 24);
 
-          ctx.fillStyle = "#64748b";
-          ctx.font = '10px "Hiragino Sans", "Meiryo", sans-serif';
-          ctx.fillText(st.furigana || "", x + 52, y + 23);
+            ctx.fillStyle = "#64748b";
+            ctx.font = '9px "Hiragino Sans", "Meiryo", sans-serif';
+            ctx.fillText(st.furigana || "", x + 36, y + 18);
 
-          ctx.fillStyle = "#0f172a";
-          ctx.font = 'bold 15px "Hiragino Sans", "Meiryo", sans-serif';
-          ctx.fillText(st.name, x + 52, y + 43);
+            ctx.fillStyle = "#0f172a";
+            ctx.font = 'bold 13px "Hiragino Sans", "Meiryo", sans-serif';
+            ctx.fillText(st.name, x + 36, y + 34);
+          }
         }
       });
     });
@@ -1043,6 +1428,100 @@ export default function App() {
     link.click();
   };
 
+  const renderSeatCardContent = (
+    student: StudentEntry | null,
+    mode: SeatDisplayMode,
+    editableHint = false
+  ) => {
+    if (!student) {
+      return (
+        <div
+          style={{
+            width: "100%",
+            textAlign: "center",
+            fontSize: 11,
+            fontWeight: 700,
+            color: "#64748b",
+          }}
+        >
+          {editableHint ? "クリックして入力" : ""}
+        </div>
+      );
+    }
+
+    if (mode === "kanji-only") {
+      return (
+        <div
+          style={{
+            width: "100%",
+            textAlign: "center",
+            fontSize: 13,
+            fontWeight: 800,
+            color: "#0f172a",
+            lineHeight: 1.25,
+            wordBreak: "break-word",
+          }}
+        >
+          {formatKanjiFullNameOnly(student.name)}
+        </div>
+      );
+    }
+
+    return (
+      <>
+        <span
+          style={{
+            fontSize: 10,
+            fontWeight: 800,
+            color: "#4338ca",
+            backgroundColor: "#eef2ff",
+            borderRadius: 5,
+            padding: "1px 5px",
+            lineHeight: 1.2,
+            flexShrink: 0,
+          }}
+        >
+          {student.number}
+        </span>
+
+        <div
+          style={{
+            flex: 1,
+            minWidth: 0,
+            display: "flex",
+            flexDirection: "column",
+            justifyContent: "center",
+            gap: 1,
+          }}
+        >
+          {mode === "name-kana" && (
+            <div
+              style={{
+                fontSize: 9,
+                color: "#64748b",
+                lineHeight: 1.15,
+                wordBreak: "break-word",
+              }}
+            >
+              {student.furigana || " "}
+            </div>
+          )}
+          <div
+            style={{
+              fontSize: 13,
+              fontWeight: 800,
+              color: "#0f172a",
+              lineHeight: 1.2,
+              wordBreak: "break-word",
+            }}
+          >
+            {student.name}
+          </div>
+        </div>
+      </>
+    );
+  };
+
   const isSchoolCountMatched =
     activeStudents.length > 0 && activeStudents.length === enabledSeatCount;
 
@@ -1050,14 +1529,14 @@ export default function App() {
     <div
       style={{
         backgroundColor: "#14532d",
-        border: "4px solid #92400e",
-        borderRadius: 10,
+        border: "3px solid #92400e",
+        borderRadius: 8,
         color: "#f8fafc",
         textAlign: "center",
         fontWeight: 800,
-        fontSize: 18,
+        fontSize: 15,
         letterSpacing: "0.25em",
-        padding: "10px 16px",
+        padding: "7px 14px",
       }}
     >
       {frontAnchor === "top-blackboard" ? "黒 板" : "教 卓"}
@@ -1072,14 +1551,14 @@ export default function App() {
         background:
           "linear-gradient(160deg, #eff6ff 0%, #fefce8 55%, #f0fdf4 100%)",
         color: "#0f172a",
-        padding: "28px 16px",
+        padding: "24px 14px",
         fontFamily:
           '"Hiragino Sans", "Meiryo", system-ui, -apple-system, sans-serif',
       }}
     >
       <style>{`
         @media print {
-          .no-print {
+          .no-print, [data-export-ignore="true"] {
             display: none !important;
           }
           .seat-app-outer {
@@ -1091,7 +1570,7 @@ export default function App() {
             box-shadow: none !important;
             border: none !important;
             max-width: 100% !important;
-            padding: 12px !important;
+            padding: 10px !important;
           }
         }
       `}</style>
@@ -1105,7 +1584,7 @@ export default function App() {
           borderRadius: 20,
           boxShadow: "0 12px 32px rgba(15, 23, 42, 0.08)",
           border: "1px solid #e2e8f0",
-          padding: "28px 24px",
+          padding: "24px 20px",
         }}
       >
         <header
@@ -1116,8 +1595,8 @@ export default function App() {
             alignItems: "center",
             flexWrap: "wrap",
             gap: 12,
-            paddingBottom: 16,
-            marginBottom: 24,
+            paddingBottom: 14,
+            marginBottom: 20,
             borderBottom: "2px solid #f1f5f9",
           }}
         >
@@ -1188,35 +1667,35 @@ export default function App() {
         )}
 
         {step === "welcome" && (
-          <section style={{ textAlign: "center", padding: "12px 8px" }}>
+          <section style={{ textAlign: "center", padding: "8px 4px" }}>
             <h1
               style={{
-                fontSize: 34,
+                fontSize: 32,
                 fontWeight: 800,
                 color: "#0f172a",
-                margin: "0 0 12px",
+                margin: "0 0 10px",
               }}
             >
               ようこそ！
             </h1>
             <p
               style={{
-                fontSize: 16,
+                fontSize: 15,
                 color: "#475569",
                 lineHeight: 1.7,
-                maxWidth: 560,
-                margin: "0 auto 28px",
+                maxWidth: 600,
+                margin: "0 auto 24px",
               }}
             >
-              用途に合わせて席替えを作成できます。入力内容はブラウザに自動保存されます。
+              用途に合わせて席替えを作成できます。入力内容や前回の座席配置はブラウザに自動保存されます。
             </p>
 
             <div
               style={{
                 display: "grid",
                 gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
-                gap: 20,
-                maxWidth: 720,
+                gap: 18,
+                maxWidth: 740,
                 margin: "0 auto 24px",
               }}
             >
@@ -1232,14 +1711,14 @@ export default function App() {
                   backgroundColor: "#eef2ff",
                   border: "2px solid #6366f1",
                   borderRadius: 16,
-                  padding: "24px 20px",
+                  padding: "20px 18px",
                   textAlign: "left",
                   cursor: "pointer",
                 }}
               >
                 <div
                   style={{
-                    fontSize: 22,
+                    fontSize: 21,
                     fontWeight: 800,
                     color: "#1e1b4b",
                     marginBottom: 6,
@@ -1247,7 +1726,7 @@ export default function App() {
                 >
                   学校用の席替え
                 </div>
-                <div style={{ fontSize: 14, color: "#312e81", lineHeight: 1.5 }}>
+                <div style={{ fontSize: 13, color: "#312e81", lineHeight: 1.5 }}>
                   名簿を表に入力し、席の形を決めて配置します。
                 </div>
               </button>
@@ -1263,14 +1742,14 @@ export default function App() {
                   backgroundColor: "#fffbeb",
                   border: "2px solid #f59e0b",
                   borderRadius: 16,
-                  padding: "24px 20px",
+                  padding: "20px 18px",
                   textAlign: "left",
                   cursor: "pointer",
                 }}
               >
                 <div
                   style={{
-                    fontSize: 22,
+                    fontSize: 21,
                     fontWeight: 800,
                     color: "#451a03",
                     marginBottom: 6,
@@ -1278,10 +1757,186 @@ export default function App() {
                 >
                   食事会用の席替え
                 </div>
-                <div style={{ fontSize: 14, color: "#78350f", lineHeight: 1.5 }}>
+                <div style={{ fontSize: 13, color: "#78350f", lineHeight: 1.5 }}>
                   テーブル数と定員を決めて、席番号つきで割り振ります。
                 </div>
               </button>
+            </div>
+
+            <div
+              style={{
+                maxWidth: 860,
+                margin: "0 auto 20px",
+                backgroundColor: "#f8fafc",
+                border: "1.5px solid #cbd5e1",
+                borderRadius: 16,
+                padding: "16px 18px",
+                textAlign: "left",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 10,
+                  marginBottom: 10,
+                }}
+              >
+                <div>
+                  <h2
+                    style={{
+                      fontSize: 17,
+                      fontWeight: 800,
+                      color: "#0f172a",
+                      margin: "0 0 3px",
+                    }}
+                  >
+                    現在の座席表を登録
+                  </h2>
+                  <p style={{ fontSize: 12, color: "#475569", margin: 0 }}>
+                    今座っている席を登録すると、次回のランダム・手動席替えで「同じ人が隣にならない」判定の基準になります（前回保存状態：
+                    <strong>{previousSeatGrid ? "保存あり" : "未登録"}</strong>）。
+                  </p>
+                </div>
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {assignedResultGrid.some((row) =>
+                    row.some((cell) => cell.student !== null)
+                  ) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCurrentSeatGrid(cloneSeatGrid(assignedResultGrid));
+                          setSaveNotice(
+                            "直近の座席表の内容を現在の座席表欄に読み込みました。"
+                          );
+                        }}
+                        style={{
+                          backgroundColor: "#ffffff",
+                          color: "#334155",
+                          border: "1px solid #94a3b8",
+                          borderRadius: 8,
+                          padding: "7px 12px",
+                          fontSize: 12,
+                          fontWeight: 700,
+                          cursor: "pointer",
+                        }}
+                      >
+                        最新の座席表を反映
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    onClick={handleRegisterCurrentSeatMap}
+                    style={{
+                      backgroundColor: "#4338ca",
+                      color: "#ffffff",
+                      border: "none",
+                      borderRadius: 8,
+                      padding: "7px 14px",
+                      fontSize: 12,
+                      fontWeight: 800,
+                      cursor: "pointer",
+                    }}
+                  >
+                    現在の座席表を登録
+                  </button>
+                </div>
+              </div>
+
+              {errorMessage && (
+                <div
+                  style={{
+                    backgroundColor: "#fef2f2",
+                    border: "1px solid #fca5a5",
+                    color: "#b91c1c",
+                    borderRadius: 8,
+                    padding: "8px 12px",
+                    fontSize: 12,
+                    fontWeight: 700,
+                    marginBottom: 10,
+                  }}
+                >
+                  {errorMessage}
+                </div>
+              )}
+
+              <div
+                style={{
+                  overflowX: "auto",
+                  padding: 8,
+                  backgroundColor: "#ffffff",
+                  border: "1px solid #e2e8f0",
+                  borderRadius: 10,
+                }}
+              >
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: `repeat(${colCount}, minmax(96px, 1fr))`,
+                    gap: 6,
+                  }}
+                >
+                  {syncedCurrentGridForStart.map((row, rIdx) =>
+                    row.map((cell, cIdx) => (
+                      <div
+                        key={cell.id}
+                        style={{
+                          border: cell.enabled
+                            ? "1px solid #cbd5e1"
+                            : "1px dashed #cbd5e1",
+                          backgroundColor: cell.enabled ? "#f8fafc" : "#f1f5f9",
+                          borderRadius: 6,
+                          padding: 5,
+                          opacity: cell.enabled ? 1 : 0.55,
+                        }}
+                      >
+                        <div
+                          style={{
+                            fontSize: 10,
+                            color: "#64748b",
+                            marginBottom: 3,
+                            fontWeight: 700,
+                          }}
+                        >
+                          {rIdx + 1}行-{cIdx + 1}列
+                        </div>
+                        {cell.enabled ? (
+                          <select
+                            aria-label={`${rIdx + 1}行${cIdx + 1}列の現在の生徒`}
+                            value={cell.student?.id ?? ""}
+                            onChange={(e) =>
+                              handleCurrentSeatAssign(rIdx, cIdx, e.target.value)
+                            }
+                            style={{
+                              width: "100%",
+                              fontSize: 11,
+                              padding: "3px 4px",
+                              borderRadius: 5,
+                              border: "1px solid #94a3b8",
+                              backgroundColor: "#ffffff",
+                              color: "#0f172a",
+                            }}
+                          >
+                            <option value="">空席</option>
+                            {activeStudents.map((st) => (
+                              <option key={st.id} value={st.id}>
+                                {st.number}. {st.name}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <div style={{ fontSize: 10, color: "#94a3b8" }}>
+                            OFF
+                          </div>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
             </div>
 
             <button
@@ -1330,25 +1985,37 @@ export default function App() {
                   marginBottom: 8,
                 }}
               >
-                テーブルの数（1〜20）
+                テーブルの数（1〜20の範囲で入力すると机ごとの人数を入力できます）
               </label>
               <input
                 id="dinner-table-count"
                 type="number"
-                min={1}
-                max={20}
-                value={tableCount}
-                onChange={(e) => handleTableCountChange(Number(e.target.value))}
+                value={tableCountInput}
+                onChange={(e) => handleTableCountInputChange(e.target.value)}
                 style={{
                   width: 140,
                   padding: "10px 14px",
                   fontSize: 18,
                   fontWeight: 700,
                   borderRadius: 10,
-                  border: "2px solid #94a3b8",
+                  border: canEditPerTableCapacity
+                    ? "2px solid #94a3b8"
+                    : "2px solid #ef4444",
                   backgroundColor: "#ffffff",
                 }}
               />
+              {!canEditPerTableCapacity && (
+                <div
+                  style={{
+                    marginTop: 8,
+                    fontSize: 13,
+                    fontWeight: 700,
+                    color: "#b91c1c",
+                  }}
+                >
+                  1〜20の範囲外のため、机ごとの人数は入力できません。1〜20の数字を入力してください。
+                </div>
+              )}
             </div>
 
             <div
@@ -1357,6 +2024,7 @@ export default function App() {
                 gridTemplateColumns: "repeat(auto-fill, minmax(185px, 1fr))",
                 gap: 14,
                 marginBottom: 20,
+                opacity: canEditPerTableCapacity ? 1 : 0.55,
               }}
             >
               {capacities.map((cap, idx) => {
@@ -1389,6 +2057,7 @@ export default function App() {
                         type="number"
                         min={1}
                         max={30}
+                        disabled={!canEditPerTableCapacity}
                         value={cap}
                         onChange={(e) =>
                           handleCapacityChange(idx, Number(e.target.value))
@@ -1400,7 +2069,12 @@ export default function App() {
                           fontWeight: 700,
                           borderRadius: 8,
                           border: "1px solid #94a3b8",
-                          backgroundColor: "#ffffff",
+                          backgroundColor: canEditPerTableCapacity
+                            ? "#ffffff"
+                            : "#e2e8f0",
+                          cursor: canEditPerTableCapacity
+                            ? "text"
+                            : "not-allowed",
                         }}
                       />
                       <span style={{ fontWeight: 700, color: accent.text }}>
@@ -1486,7 +2160,7 @@ export default function App() {
                 marginBottom: 22,
               }}
             >
-              合計 {tableCount} テーブル ／ 定員合計 {dinnerTotalCapacity} 人分
+              合計 {canEditPerTableCapacity ? parsedTableCount : "—"} テーブル ／ 定員合計 {dinnerTotalCapacity} 人分
             </div>
 
             <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
@@ -1508,19 +2182,22 @@ export default function App() {
               </button>
               <button
                 type="button"
+                disabled={!canEditPerTableCapacity}
                 onClick={() => {
                   setErrorMessage("");
                   setStep("dinner-names");
                 }}
                 style={{
-                  backgroundColor: "#047857",
-                  color: "#ffffff",
+                  backgroundColor: canEditPerTableCapacity
+                    ? "#047857"
+                    : "#cbd5e1",
+                  color: canEditPerTableCapacity ? "#ffffff" : "#64748b",
                   border: "none",
                   borderRadius: 12,
                   padding: "12px 24px",
                   fontSize: 16,
                   fontWeight: 700,
-                  cursor: "pointer",
+                  cursor: canEditPerTableCapacity ? "pointer" : "not-allowed",
                 }}
               >
                 次へ：名前を入力
@@ -2552,6 +3229,151 @@ export default function App() {
 
             <div
               style={{
+                marginTop: 14,
+                backgroundColor: "#f8fafc",
+                border: "1px solid #cbd5e1",
+                borderRadius: 12,
+                padding: "10px 14px",
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setIsOptionsOpen((prev) => !prev)}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  width: "100%",
+                  background: "transparent",
+                  border: "none",
+                  padding: 0,
+                  fontSize: 14,
+                  fontWeight: 800,
+                  color: "#1e1b4b",
+                  cursor: "pointer",
+                }}
+              >
+                <span>オプション</span>
+                <span style={{ fontSize: 12, color: "#4338ca" }}>
+                  {isOptionsOpen ? "閉じる ▲" : "開く ▼"}
+                </span>
+              </button>
+
+              {isOptionsOpen && (
+                <div
+                  style={{
+                    marginTop: 12,
+                    paddingTop: 12,
+                    borderTop: "1px solid #e2e8f0",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: 13,
+                      fontWeight: 700,
+                      color: "#0f172a",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={schoolOptions.avoidSameNeighbors}
+                      onChange={(e) =>
+                        setSchoolOptions((prev) => ({
+                          ...prev,
+                          avoidSameNeighbors: e.target.checked,
+                        }))
+                      }
+                    />
+                    <span>
+                      前回と同じ隣を避ける（{previousSeatGrid ? "保存あり" : "未保存"}）
+                    </span>
+                  </label>
+
+                  <div>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                        marginBottom: 6,
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontSize: 13,
+                          fontWeight: 800,
+                          color: "#1e1b4b",
+                        }}
+                      >
+                        前の2行に優先配置（{schoolOptions.frontTwoRowStudentIds.length}人）
+                      </span>
+                      {schoolOptions.frontTwoRowStudentIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSchoolOptions((prev) => ({
+                              ...prev,
+                              frontTwoRowStudentIds: [],
+                            }))
+                          }
+                          style={{
+                            backgroundColor: "#ffffff",
+                            color: "#4338ca",
+                            border: "1px solid #818cf8",
+                            borderRadius: 6,
+                            padding: "2px 8px",
+                            fontSize: 11,
+                            fontWeight: 700,
+                            cursor: "pointer",
+                          }}
+                        >
+                          解除
+                        </button>
+                      )}
+                    </div>
+
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {activeStudents.map((st) => {
+                        const selected =
+                          schoolOptions.frontTwoRowStudentIds.includes(st.id);
+                        return (
+                          <button
+                            key={st.id}
+                            type="button"
+                            onClick={() => toggleFrontTwoRowStudent(st.id)}
+                            style={{
+                              backgroundColor: selected ? "#4338ca" : "#ffffff",
+                              color: selected ? "#ffffff" : "#1e293b",
+                              border: selected
+                                ? "1.5px solid #312e81"
+                                : "1px solid #cbd5e1",
+                              borderRadius: 999,
+                              padding: "4px 10px",
+                              fontSize: 12,
+                              fontWeight: 700,
+                              cursor: "pointer",
+                            }}
+                          >
+                            {st.number}. {st.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div
+              style={{
                 display: "flex",
                 gap: 12,
                 flexWrap: "wrap",
@@ -2614,11 +3436,11 @@ export default function App() {
                 alignItems: "center",
                 flexWrap: "wrap",
                 gap: 12,
-                marginBottom: 16,
+                marginBottom: 14,
               }}
             >
               <div className="no-print">
-                <h2 style={{ fontSize: 26, fontWeight: 800, margin: "0 0 4px" }}>
+                <h2 style={{ fontSize: 24, fontWeight: 800, margin: "0 0 4px" }}>
                   {schoolMode === "random"
                     ? "座席表（ランダム配置）"
                     : "座席表（手動配置）"}
@@ -2642,7 +3464,7 @@ export default function App() {
                     color: "#1e293b",
                     border: "none",
                     borderRadius: 10,
-                    padding: "9px 14px",
+                    padding: "8px 13px",
                     fontSize: 13,
                     fontWeight: 700,
                     cursor: "pointer",
@@ -2665,7 +3487,7 @@ export default function App() {
                     color: "#1e293b",
                     border: "1px solid #94a3b8",
                     borderRadius: 10,
-                    padding: "9px 14px",
+                    padding: "8px 13px",
                     fontSize: 13,
                     fontWeight: 700,
                     cursor: "pointer",
@@ -2683,7 +3505,7 @@ export default function App() {
                       color: "#ffffff",
                       border: "none",
                       borderRadius: 10,
-                      padding: "9px 14px",
+                      padding: "8px 13px",
                       fontSize: 13,
                       fontWeight: 800,
                       cursor: "pointer",
@@ -2710,7 +3532,7 @@ export default function App() {
                         color: isSwapMode ? "#ffffff" : "#451a03",
                         border: "1.5px solid #d97706",
                         borderRadius: 10,
-                        padding: "9px 14px",
+                        padding: "8px 13px",
                         fontSize: 13,
                         fontWeight: 800,
                         cursor: "pointer",
@@ -2726,7 +3548,7 @@ export default function App() {
                         color: "#ffffff",
                         border: "none",
                         borderRadius: 10,
-                        padding: "9px 14px",
+                        padding: "8px 13px",
                         fontSize: 13,
                         fontWeight: 800,
                         cursor: "pointer",
@@ -2745,7 +3567,7 @@ export default function App() {
                     color: "#ffffff",
                     border: "none",
                     borderRadius: 10,
-                    padding: "9px 14px",
+                    padding: "8px 13px",
                     fontSize: 13,
                     fontWeight: 800,
                     cursor: "pointer",
@@ -2761,7 +3583,7 @@ export default function App() {
                     color: "#ffffff",
                     border: "none",
                     borderRadius: 10,
-                    padding: "9px 14px",
+                    padding: "8px 13px",
                     fontSize: 13,
                     fontWeight: 800,
                     cursor: "pointer",
@@ -2777,7 +3599,7 @@ export default function App() {
                     color: "#ffffff",
                     border: "none",
                     borderRadius: 10,
-                    padding: "9px 14px",
+                    padding: "8px 13px",
                     fontSize: 13,
                     fontWeight: 800,
                     cursor: "pointer",
@@ -2795,14 +3617,14 @@ export default function App() {
                   backgroundColor: "#fffbeb",
                   border: "2px solid #f59e0b",
                   borderRadius: 14,
-                  padding: 16,
-                  marginBottom: 16,
+                  padding: 14,
+                  marginBottom: 14,
                 }}
               >
                 <div
                   style={{
                     fontWeight: 800,
-                    fontSize: 15,
+                    fontSize: 14,
                     color: "#451a03",
                     marginBottom: 8,
                   }}
@@ -2825,8 +3647,8 @@ export default function App() {
                     placeholder="番号・名前・ふりがなで絞り込み"
                     style={{
                       flex: "1 1 260px",
-                      padding: "10px 12px",
-                      fontSize: 15,
+                      padding: "9px 12px",
+                      fontSize: 14,
                       fontWeight: 700,
                       borderRadius: 10,
                       border: "2px solid #d97706",
@@ -2841,8 +3663,8 @@ export default function App() {
                       color: "#ffffff",
                       border: "none",
                       borderRadius: 10,
-                      padding: "10px 18px",
-                      fontSize: 14,
+                      padding: "9px 16px",
+                      fontSize: 13,
                       fontWeight: 800,
                       cursor: "pointer",
                     }}
@@ -2860,8 +3682,8 @@ export default function App() {
                       color: "#334155",
                       border: "none",
                       borderRadius: 10,
-                      padding: "10px 14px",
-                      fontSize: 14,
+                      padding: "9px 14px",
+                      fontSize: 13,
                       fontWeight: 700,
                       cursor: "pointer",
                     }}
@@ -2881,14 +3703,14 @@ export default function App() {
                           backgroundColor: "#ffffff",
                           border: "1.5px solid #f59e0b",
                           borderRadius: 8,
-                          padding: "6px 10px",
-                          fontSize: 13,
+                          padding: "5px 10px",
+                          fontSize: 12,
                           fontWeight: 700,
                           color: "#0f172a",
                           cursor: "pointer",
                         }}
                       >
-                        <span style={{ color: "#b45309", marginRight: 6 }}>
+                        <span style={{ color: "#b45309", marginRight: 5 }}>
                           [{cand.number}]
                         </span>
                         {cand.name}
@@ -2908,10 +3730,10 @@ export default function App() {
                   border: "1px solid #6ee7b7",
                   color: "#065f46",
                   borderRadius: 10,
-                  padding: "10px 14px",
-                  fontSize: 14,
+                  padding: "9px 14px",
+                  fontSize: 13,
                   fontWeight: 700,
-                  marginBottom: 16,
+                  marginBottom: 14,
                 }}
               >
                 {manualFeedback}
@@ -2919,26 +3741,26 @@ export default function App() {
             )}
 
             {frontAnchor === "top-blackboard" && (
-              <div style={{ marginBottom: 18 }}>{frontBanner}</div>
+              <div style={{ marginBottom: 12 }}>{frontBanner}</div>
             )}
 
             <div
               style={{
                 overflowX: "auto",
-                padding: 14,
+                padding: 8,
                 backgroundColor: "#f8fafc",
                 border: "1px solid #cbd5e1",
-                borderRadius: 14,
+                borderRadius: 12,
               }}
             >
               <div
                 style={{
                   display: "grid",
                   gridTemplateColumns: `repeat(${resultColCount}, minmax(${seatMinWidthPx}px, 1fr))`,
-                  gap: 12,
+                  gap: 6,
                 }}
               >
-                {displayResultRows.map(({ row, actualRowIdx }) =>
+                {displayResultRows.map(({ row, actualRowIdx }, visualRowIdx) =>
                   row.map((cell, cIdx) => {
                     if (!cell.enabled) {
                       return (
@@ -2947,7 +3769,7 @@ export default function App() {
                           aria-hidden="true"
                           style={{
                             minHeight: seatMinHeightPx,
-                            borderRadius: 10,
+                            borderRadius: 8,
                             backgroundColor: "transparent",
                           }}
                         />
@@ -2961,6 +3783,7 @@ export default function App() {
                     const isSwapSourceThis =
                       swapSource?.row === actualRowIdx &&
                       swapSource?.col === cIdx;
+                    const isFrontTwoRow = visualRowIdx < 2;
 
                     return (
                       <div
@@ -2971,92 +3794,41 @@ export default function App() {
                         }
                         style={{
                           minHeight: seatMinHeightPx,
-                          borderRadius: 10,
+                          borderRadius: 8,
                           border:
                             isEditingThis || isSwapSourceThis
-                              ? "2.5px solid #d97706"
+                              ? "2px solid #d97706"
                               : student
-                                ? "2px solid #6366f1"
-                                : "2px dashed #94a3b8",
+                                ? isFrontTwoRow &&
+                                  schoolOptions.frontTwoRowStudentIds.length > 0
+                                  ? "2px solid #4f46e5"
+                                  : "1.5px solid #6366f1"
+                                : "1.5px dashed #94a3b8",
                           backgroundColor:
                             isEditingThis || isSwapSourceThis
                               ? "#fffbeb"
                               : student
-                                ? "#ffffff"
+                                ? isFrontTwoRow &&
+                                  schoolOptions.frontTwoRowStudentIds.length > 0
+                                  ? "#f5f7ff"
+                                  : "#ffffff"
                                 : "#f1f5f9",
                           boxShadow: student
-                            ? "0 2px 6px rgba(15, 23, 42, 0.05)"
+                            ? "0 1px 3px rgba(15, 23, 42, 0.05)"
                             : "none",
-                          padding: "8px 10px",
+                          padding: "4px 6px",
                           display: "flex",
                           alignItems: "center",
-                          gap: 8,
+                          gap: 4,
                           cursor:
                             schoolMode === "manual" ? "pointer" : "default",
                           userSelect: "none",
                         }}
                       >
-                        {student ? (
-                          <>
-                            <span
-                              style={{
-                                fontSize: 11,
-                                fontWeight: 800,
-                                color: "#4338ca",
-                                backgroundColor: "#eef2ff",
-                                borderRadius: 6,
-                                padding: "2px 6px",
-                                lineHeight: 1.2,
-                                flexShrink: 0,
-                              }}
-                            >
-                              {student.number}
-                            </span>
-
-                            <div
-                              style={{
-                                flex: 1,
-                                minWidth: 0,
-                                display: "flex",
-                                flexDirection: "column",
-                                justifyContent: "center",
-                              }}
-                            >
-                              <div
-                                style={{
-                                  fontSize: 10,
-                                  color: "#64748b",
-                                  lineHeight: 1.25,
-                                  wordBreak: "break-word",
-                                }}
-                              >
-                                {student.furigana || " "}
-                              </div>
-                              <div
-                                style={{
-                                  fontSize: 15,
-                                  fontWeight: 800,
-                                  color: "#0f172a",
-                                  lineHeight: 1.3,
-                                  wordBreak: "break-word",
-                                }}
-                              >
-                                {student.name}
-                              </div>
-                            </div>
-                          </>
-                        ) : (
-                          <div
-                            style={{
-                              width: "100%",
-                              textAlign: "center",
-                              fontSize: 12,
-                              fontWeight: 700,
-                              color: "#64748b",
-                            }}
-                          >
-                            {schoolMode === "manual" ? "クリックして入力" : ""}
-                          </div>
+                        {renderSeatCardContent(
+                          student,
+                          seatDisplayMode,
+                          schoolMode === "manual"
                         )}
                       </div>
                     );
@@ -3066,8 +3838,52 @@ export default function App() {
             </div>
 
             {frontAnchor === "bottom-teacher-desk" && (
-              <div style={{ marginTop: 18 }}>{frontBanner}</div>
+              <div style={{ marginTop: 12 }}>{frontBanner}</div>
             )}
+
+            <div
+              className="no-print"
+              data-export-ignore="true"
+              style={{
+                marginTop: 14,
+                paddingTop: 12,
+                borderTop: "1px solid #e2e8f0",
+                display: "flex",
+                gap: 8,
+                flexWrap: "wrap",
+              }}
+            >
+              {(
+                [
+                  { mode: "current" as SeatDisplayMode, label: "標準表示" },
+                  { mode: "name-kana" as SeatDisplayMode, label: "名前＋ふりがな" },
+                  { mode: "kanji-only" as SeatDisplayMode, label: "漢字のみ" },
+                ] as const
+              ).map((option) => {
+                const active = seatDisplayMode === option.mode;
+                return (
+                  <button
+                    key={option.mode}
+                    type="button"
+                    onClick={() => setSeatDisplayMode(option.mode)}
+                    style={{
+                      padding: "7px 13px",
+                      borderRadius: 9,
+                      border: active
+                        ? "2px solid #4338ca"
+                        : "1px solid #cbd5e1",
+                      backgroundColor: active ? "#eef2ff" : "#ffffff",
+                      color: active ? "#1e1b4b" : "#334155",
+                      fontSize: 12,
+                      fontWeight: 800,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
           </section>
         )}
       </div>
