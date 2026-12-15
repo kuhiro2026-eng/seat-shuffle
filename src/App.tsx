@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type ClipboardEvent } from "react";
+import { Analytics } from "@vercel/analytics/react";
 
 type ScreenStep =
   | "welcome"
@@ -3887,6 +3888,7 @@ export default function App() {
           </section>
         )}
       </div>
+      <Analytics />
     </div>
   );
 }
